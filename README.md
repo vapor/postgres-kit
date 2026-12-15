@@ -165,6 +165,55 @@ pool.withConnection { conn in
 }
 ```
 
+### Pooled query pipelining
+
+This branch pins the `in2core/postgres-nio` fork for pipelining and the `waitForReadyForQuery()` API. For Fluent integration, use the matching `codex/query-pipelining` branch of `in2core/fluent-postgres-driver`.
+
+Configure the physical connection count and the maximum number of concurrent independent statements separately. Use the same pool for every handle in a database driver and shut it down before stopping the event loops.
+
+```swift
+configuration.coreConfiguration.options.maximumPipelineDepth = 8
+let pool = PostgresConnectionPool(
+    source: PostgresConnectionSource(sqlConfiguration: configuration),
+    maxConnectionsPerEventLoop: 6,
+    requestTimeout: .seconds(10),
+    on: eventLoopGroup
+)
+let db = pool.database(logger: logger, on: eventLoop).sql()
+// Run independent queries concurrently on db.
+try await pool.shutdownAsync()
+```
+
+With the companion Fluent driver, set the same option on the configuration passed to `.postgres(configuration:...)`. Only the AsyncKit driver uses this scheduler. The existing `PostgresClient` driver and the standalone AsyncKit pool extensions retain their own checkout behavior. At depth 1 (the default), `PostgresConnectionPool` delegates directly to AsyncKit.
+
+- Each event loop has a FIFO queue. The scheduler spreads requests over physical connections and fills the least occupied eligible pipeline. Six connections at depth 8 admit up to 48 shared operations per loop. Checkout time includes the wait for a physical connection.
+- Top-level SQLKit selects, inserts, updates and deletes qualify, including Fluent's insert plus returning-ID expression. Locking selects, common table expressions, raw statements, schema changes, explicit connection leases and sessions use an exclusive connection. A waiting exclusive request prevents later shared requests from overtaking it.
+- Classification uses the outer expression type. It cannot identify stateful functions or raw fragments inside typed expressions. Keep session-dependent work in `withSession` or `withConnection` and use the provided handle throughout. Use a dedicated connection for long-lived listeners. Custom expressions may adopt `PostgresPipelineExpression` only if each execution is one independent statement.
+- The scheduler removes cancelled async waiters. Sent statements may still take effect. On final release it waits for PostgreSQL to finish the replies and discards a connection with an abandoned transaction. A connection failure never triggers automatic replay. On shutdown it rejects pending requests and waits for active leases, so callers must finish consuming their results.
+- `try await pool.pipelineMetrics(on: eventLoop).get()` reports connection and slot usage, waiting requests, the peak shared count, timeouts, checkouts and cumulative checkout wait. It returns `nil` at depth 1.
+
+#### Verification
+
+Use a disposable local PostgreSQL database. The test suites create and remove database objects. Set `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` and `POSTGRES_PORT` as needed.
+
+```sh
+swift test
+swift build --build-tests -c release -Xswiftc -enable-testing
+python3 Tests/PipelineLatency.py --rtt-ms 140
+```
+
+The Python helper binds only to loopback and forwards to local PostgreSQL. It delays traffic by half the requested round-trip time in each direction. The test warms up six connections, then submits 16 bound one-row selects per concurrent slot and checks every result. The fixed delay does not model packet loss, locks, or production workload variation.
+
+One PostgreSQL 18.6 release benchmark with 140 ms of added round-trip delay gave the following results.
+
+| Depth | Queries/s | p95 latency | Peak shared slots |
+| --- | ---: | ---: | ---: |
+| 1 | 41.4 | 148.9 ms | Disabled |
+| 4 | 162.4 | 150.4 ms | 24 |
+| 8 | 322.6 | 153.7 ms | 48 |
+
+To test the companion Fluent checkout, configure separate disposable databases with `POSTGRES_DB_A` and `POSTGRES_DB_B` and run `POSTGRES_TEST_PIPELINE_DEPTH=8 swift test` from that checkout.
+
 ### PostgresDatabase
 
 Both `EventLoopGroupConnectionPool` and `EventLoopConnectionPool` can be used to create instances of `PostgresDatabase`.

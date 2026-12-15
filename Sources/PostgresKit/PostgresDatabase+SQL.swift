@@ -46,49 +46,56 @@ extension PostgresSQLDatabase: SQLDatabase, PostgresDatabase {
         PostgresDialect()
     }
 
-    func execute(sql query: any SQLExpression, _ onRow: @escaping @Sendable (any SQLRow) -> Void) -> EventLoopFuture<Void> {
+    private func prepare(_ query: any SQLExpression) throws -> PostgresQuery {
         let (sql, binds) = self.serialize(query)
-
         if let queryLogLevel = self.queryLogLevel {
             self.logger.log(level: queryLogLevel, "Executing query", metadata: ["sql": .string(sql), "binds": .array(binds.map { .string("\($0)") })])
         }
-        return self.eventLoop.makeCompletedFuture {
-            var bindings = PostgresBindings(capacity: binds.count)
-            for bind in binds {
-                try PostgresDataTranslation.encode(value: bind, in: self.encodingContext, to: &bindings)
+        var bindings = PostgresBindings(capacity: binds.count)
+        for bind in binds {
+            try PostgresDataTranslation.encode(value: bind, in: self.encodingContext, to: &bindings)
+        }
+        return .init(unsafeSQL: sql, binds: bindings)
+    }
+
+    func execute(sql query: any SQLExpression, _ onRow: @escaping @Sendable (any SQLRow) -> Void) -> EventLoopFuture<Void> {
+        self.eventLoop.makeCompletedFuture { try self.prepare(query) }.flatMap { statement in
+            if let database = self.database as? PipelineDatabase, allowsPostgresPipelining(query) {
+                return database.scheduler.withLease(shared: true, logger: self.logger) { connection in
+                    connection.query(statement.pipelined(), logger: self.logger) {
+                        onRow($0.sql(decodingContext: self.decodingContext))
+                    }.map { _ in }
+                }
             }
-            return bindings
-        }.flatMap { bindings in self.database.withConnection {
-            $0.query(
-                .init(unsafeSQL: sql, binds: bindings),
-                logger: $0.logger,
-                { onRow($0.sql(decodingContext: self.decodingContext)) }
-            )
-        } }.map { _ in }
+            return self.database.withConnection { connection in
+                connection.query(statement, logger: connection.logger) {
+                    onRow($0.sql(decodingContext: self.decodingContext))
+                }.map { _ in }
+            }
+        }
     }
 
     func execute(
         sql query: any SQLExpression,
         _ onRow: @escaping @Sendable (any SQLRow) -> Void
     ) async throws {
-        let (sql, binds) = self.serialize(query)
-
-        if let queryLogLevel = self.queryLogLevel {
-            self.logger.log(level: queryLogLevel, "Executing query", metadata: ["sql": .string(sql), "binds": .array(binds.map { .string("\($0)") })])
+        let statement = try self.prepare(query)
+        if let database = self.database as? PipelineDatabase {
+            let shared = allowsPostgresPipelining(query)
+            try await database.scheduler.withLease(shared: shared, logger: self.logger) { connection in
+                let rows = try await connection.query(shared ? statement.pipelined() : statement, logger: self.logger)
+                for try await row in rows {
+                    onRow(row.sql(decodingContext: self.decodingContext))
+                }
+                try Task.checkCancellation()
+            }
+        } else {
+            _ = try await self.database.withConnection { connection in
+                connection.query(statement, logger: connection.logger) {
+                    onRow($0.sql(decodingContext: self.decodingContext))
+                }
+            }.get()
         }
-
-        var bindings = PostgresBindings(capacity: binds.count)
-        for bind in binds {
-            try PostgresDataTranslation.encode(value: bind, in: self.encodingContext, to: &bindings)
-        }
-
-        _ = try await self.database.withConnection {
-            $0.query(
-                .init(unsafeSQL: sql, binds: bindings),
-                logger: $0.logger,
-                { onRow($0.sql(decodingContext: self.decodingContext)) }
-            )
-        }.get()
     }
 
     func send(_ request: any PostgresRequest, logger: Logger) -> EventLoopFuture<Void> {
@@ -100,7 +107,17 @@ extension PostgresSQLDatabase: SQLDatabase, PostgresDatabase {
     }
 
     func withSession<R: Sendable>(_ closure: @escaping @Sendable (any SQLDatabase) async throws -> R) async throws -> R {
-        try await self.withConnection { c in
+        if let database = self.database as? PipelineDatabase {
+            return try await database.scheduler.withLease(shared: false, logger: self.logger) { connection in
+                try await closure(connection.sql(
+                    encodingContext: self.encodingContext,
+                    decodingContext: self.decodingContext,
+                    queryLogLevel: self.queryLogLevel,
+                    logger: self.logger
+                ))
+            }
+        }
+        return try await self.withConnection { c in
             c.eventLoop.makeFutureWithTask {
                 try await closure(c.sql(
                     encodingContext: self.encodingContext,
