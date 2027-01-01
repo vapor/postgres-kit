@@ -31,7 +31,7 @@ public final class PostgresDataDecoder {
             } catch DecodingError.dataCorrupted {
                 // Couldn't unwrap it either. Fall back to attempting a JSON decode.
                 guard let jsonData = data.jsonb ?? data.json else {
-                    throw Error.unexpectedDataType(data.type, expected: "jsonb/json")
+                    throw Error.unexpectedDataType(data.type, expected: String(describing: T.self))
                 }
                 return try self.json.decode(T.self, from: jsonData)
             }
